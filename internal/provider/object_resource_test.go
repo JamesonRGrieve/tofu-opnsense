@@ -5,72 +5,110 @@ package provider
 import (
 	"encoding/json"
 	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-func TestSubsetMatches(t *testing.T) {
+func sortedBodyKeys(m map[string]string) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+// reconcileBody produces the planned body: EXACTLY the declared (config) keys (a
+// NestedType map's planned key set must equal config's — unmanaged keys are
+// dropped, and kept out of state by Read's projection). For each declared key it
+// keeps the prior value on a bodyKeep match (a recursive value-subset, or a
+// comma-list reordered to the same set), else takes config. Each planned[k] is
+// config[k] or prior[k] — legal per element for a NestedType map. The comma-list
+// set-compare is the hard-won WG/rule reorder fix; do not regress it.
+func TestReconcileBody(t *testing.T) {
 	cases := []struct {
-		name        string
-		prior, cfg  string
-		wantMatched bool
+		name       string
+		prior, cfg map[string]string
+		want       map[string]string
 	}{
 		{
-			name:        "config subset of full device object — match (0-diff)",
-			prior:       `{"enabled":"1","name":"lab_hosts","type":"host","content":"10.0.0.1","description":"lab"}`,
-			cfg:         `{"name":"lab_hosts","content":"10.0.0.1"}`,
-			wantMatched: true,
+			name:  "config subset — declared keys keep prior; unmanaged NOT in result (dropped)",
+			prior: map[string]string{"enabled": `"1"`, "name": `"lab_hosts"`, "type": `"host"`, "content": `"10.0.0.1"`, "description": `"lab"`},
+			cfg:   map[string]string{"name": `"lab_hosts"`, "content": `"10.0.0.1"`},
+			want:  map[string]string{"name": `"lab_hosts"`, "content": `"10.0.0.1"`},
 		},
 		{
-			name:        "declared key drifted — no match (update)",
-			prior:       `{"enabled":"1","name":"lab_hosts-OLD","content":"10.0.0.1"}`,
-			cfg:         `{"name":"lab_hosts","content":"10.0.0.1"}`,
-			wantMatched: false,
+			name:  "declared scalar changed — that key takes config; only declared keys present",
+			prior: map[string]string{"enabled": `"1"`, "name": `"lab_hosts-OLD"`, "content": `"10.0.0.1"`},
+			cfg:   map[string]string{"name": `"lab_hosts"`, "content": `"10.0.0.1"`},
+			want:  map[string]string{"name": `"lab_hosts"`, "content": `"10.0.0.1"`},
 		},
 		{
-			name:        "declared key missing on device — no match",
-			prior:       `{"enabled":"1","content":"10.0.0.1"}`,
-			cfg:         `{"name":"lab_hosts","content":"10.0.0.1"}`,
-			wantMatched: false,
+			name:  "thin declared array element subset of live (server metadata) — key kept at prior full value",
+			prior: map[string]string{"name": `"p"`, "servers": `[{"name":"s","address":"1.1.1.1","port":"80","id":0,"weight":1}]`},
+			cfg:   map[string]string{"name": `"p"`, "servers": `[{"name":"s","address":"1.1.1.1","port":"80"}]`},
+			want:  map[string]string{"name": `"p"`, "servers": `[{"name":"s","address":"1.1.1.1","port":"80","id":0,"weight":1}]`},
 		},
 		{
-			name:        "key order / whitespace insensitive — match",
-			prior:       `{"content":"10.0.0.1","name":"lab_hosts"}`,
-			cfg:         "{\n  \"name\": \"lab_hosts\",\n  \"content\": \"10.0.0.1\"\n}",
-			wantMatched: true,
+			name:  "comma-list value reordered (same set) — key kept at prior; unmanaged dropped",
+			prior: map[string]string{"name": `"peer"`, "tunneladdress": `"192.168.1.0/24,192.168.255.129/32,203.0.113.0/25"`},
+			cfg:   map[string]string{"tunneladdress": `"192.168.255.129/32,192.168.1.0/24,203.0.113.0/25"`},
+			want:  map[string]string{"tunneladdress": `"192.168.1.0/24,192.168.255.129/32,203.0.113.0/25"`},
 		},
 		{
-			name:        "nested object value compared structurally — match",
-			prior:       `{"proto":{"IPv4":{"value":"IPv4","selected":1},"IPv6":{"value":"IPv6","selected":0}},"name":"a"}`,
-			cfg:         `{"proto":{"IPv6":{"value":"IPv6","selected":0},"IPv4":{"value":"IPv4","selected":1}}}`,
-			wantMatched: true,
+			name:  "comma-list value with different members — that key takes config (genuine change)",
+			prior: map[string]string{"tunneladdress": `"192.168.1.0/24,192.168.2.0/24"`},
+			cfg:   map[string]string{"tunneladdress": `"192.168.1.0/24,192.168.2.0/24,192.168.3.0/24"`},
+			want:  map[string]string{"tunneladdress": `"192.168.1.0/24,192.168.2.0/24,192.168.3.0/24"`},
 		},
 		{
-			name:        "nested object value drift — no match",
-			prior:       `{"proto":{"IPv4":{"selected":1}}}`,
-			cfg:         `{"proto":{"IPv4":{"selected":0}}}`,
-			wantMatched: false,
-		},
-		{
-			name:        "list value compared in order — match",
-			prior:       `{"servers":["1.1.1.1","8.8.8.8"],"name":"dns"}`,
-			cfg:         `{"servers":["1.1.1.1","8.8.8.8"]}`,
-			wantMatched: true,
-		},
-		{
-			name:        "invalid prior JSON — no match (fall back to diff)",
-			prior:       `not json`,
-			cfg:         `{"a":1}`,
-			wantMatched: false,
+			name:  "newly declared key not on device — taken from config",
+			prior: map[string]string{"name": `"p"`},
+			cfg:   map[string]string{"name": `"p"`, "description": `"added"`},
+			want:  map[string]string{"name": `"p"`, "description": `"added"`},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := subsetMatches(tc.prior, tc.cfg); got != tc.wantMatched {
-				t.Fatalf("subsetMatches() = %v, want %v", got, tc.wantMatched)
+			got := reconcileBody(tc.prior, tc.cfg)
+			if len(got) != len(tc.want) {
+				t.Fatalf("reconcileBody() keys=%v, want=%v", sortedBodyKeys(got), sortedBodyKeys(tc.want))
+			}
+			for k, wv := range tc.want {
+				gv, ok := got[k]
+				if !ok || !jsonEqual(json.RawMessage(gv), json.RawMessage(wv)) {
+					t.Fatalf("reconcileBody()[%q] = %q, want %q", k, gv, wv)
+				}
 			}
 		})
+	}
+}
+
+// objectToBody splits a full object into per-key JSON fragments; bodyToJSON
+// reassembles them type-exactly. The round-trip must be structurally identical,
+// and bodyToJSON must reject a non-JSON value.
+func TestObjectBodyRoundTrip(t *testing.T) {
+	full := `{"name":"web","enabled":"1","weight":5,"active":true,"servers":[{"name":"s","port":"80"}]}`
+	bm, err := objectToBody([]byte(full))
+	if err != nil {
+		t.Fatalf("objectToBody: %v", err)
+	}
+	for k, want := range map[string]string{"name": `"web"`, "enabled": `"1"`, "weight": `5`, "active": `true`} {
+		if !jsonEqual(json.RawMessage(bm[k]), json.RawMessage(want)) {
+			t.Fatalf("objectToBody[%q] = %q, want %q", k, bm[k], want)
+		}
+	}
+	out, err := bodyToJSON(bm)
+	if err != nil {
+		t.Fatalf("bodyToJSON: %v", err)
+	}
+	if !jsonEqual(json.RawMessage(out), json.RawMessage(full)) {
+		t.Fatalf("round-trip mismatch:\n got  %s\n want %s", out, full)
+	}
+	if _, err := bodyToJSON(map[string]string{"bad": `not-json`}); err == nil {
+		t.Fatalf("bodyToJSON should reject a non-JSON value")
 	}
 }
 
@@ -422,5 +460,67 @@ func TestCompactJSON(t *testing.T) {
 	// json.Marshal of a map sorts keys; whitespace is removed.
 	if out != `{"a":1,"b":2}` {
 		t.Fatalf("compactJSON = %q", out)
+	}
+}
+
+func TestRawToString(t *testing.T) {
+	cases := map[string]struct {
+		in   string
+		want string
+	}{
+		"json string": {`"58"`, "58"},
+		"number":      {`58`, "58"},
+		"empty":       {``, ""},
+		"bool":        {`true`, "true"},
+		"quoted name": {`"lagg0"`, "lagg0"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := rawToString(json.RawMessage(c.in)); got != c.want {
+				t.Fatalf("rawToString(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+func TestMatchUUIDs(t *testing.T) {
+	rows := []map[string]json.RawMessage{
+		{"uuid": json.RawMessage(`"u-2"`), "tag": json.RawMessage(`"2"`), "if": json.RawMessage(`"lagg0"`)},
+		{"uuid": json.RawMessage(`"u-58"`), "tag": json.RawMessage(`"58"`), "if": json.RawMessage(`"lagg0"`)},
+		{"uuid": json.RawMessage(`"u-58-re0"`), "tag": json.RawMessage(`"58"`), "if": json.RawMessage(`"re0"`)},
+	}
+	tests := map[string]struct {
+		decl map[string]json.RawMessage
+		keys []string
+		want []string
+	}{
+		"tag+if unique": {
+			decl: map[string]json.RawMessage{"tag": json.RawMessage(`"58"`), "if": json.RawMessage(`"lagg0"`)},
+			keys: []string{"tag", "if"},
+			want: []string{"u-58"},
+		},
+		"tag alone is ambiguous across parents": {
+			decl: map[string]json.RawMessage{"tag": json.RawMessage(`"58"`)},
+			keys: []string{"tag"},
+			want: []string{"u-58", "u-58-re0"},
+		},
+		"number vs string tag still matches": {
+			decl: map[string]json.RawMessage{"tag": json.RawMessage(`2`), "if": json.RawMessage(`"lagg0"`)},
+			keys: []string{"tag", "if"},
+			want: []string{"u-2"},
+		},
+		"no match": {
+			decl: map[string]json.RawMessage{"tag": json.RawMessage(`"99"`), "if": json.RawMessage(`"lagg0"`)},
+			keys: []string{"tag", "if"},
+			want: nil,
+		},
+	}
+	for name, c := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := matchUUIDs(rows, c.decl, c.keys)
+			if !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("matchUUIDs = %v, want %v", got, c.want)
+			}
+		})
 	}
 }
