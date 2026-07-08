@@ -60,3 +60,10 @@ same toolchain). The workspace-root `../CLAUDE.md` applies; this adds specifics.
 - **NEVER touch `house-opnsense` (the production house backbone firewall).** A
   bad write takes the whole network down. Validate only against an unambiguous
   lab OPNsense, and drive live changes via Semaphore.
+- **Address an OPNsense box ONLY by its VTEP — `house-opnsense = 192.168.255.254`,
+  `shop-opnsense = 192.168.255.255`.** NEVER a per-interface IP (`192.168.7.1`,
+  `192.168.7.126`, `192.168.8.x`, …): OOB_NET (`192.168.8.0/24`) is *stretched*
+  across house+shop, so `192.168.8.1` is **house's** OOB and is trivially mistaken
+  for shop. This caused a 2026-06-27 credential incident — a "shop" readonly-key
+  fix was run against house (`192.168.8.1`), revoking house's IaC keys. Confirm the
+  hostname (`edge.space.zephyrex.ca` = house) before ANY write.
